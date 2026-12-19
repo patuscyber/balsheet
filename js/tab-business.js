@@ -48,6 +48,13 @@ function buyWalletId(data, itemId) {
   return entry?.sourceId || '';
 }
 
+function sellWalletId(data, itemId) {
+  const entry = (data.ledger || []).find(
+    e => e.type === engine.TYPES.INVENTORY_SALE && e.refId === itemId && e.destId !== 'sys_receivable'
+  );
+  return entry?.destId || '';
+}
+
 function walletName(data, walletId) {
   return data.wallets.find(w => w.id === walletId)?.name || '';
 }
@@ -58,24 +65,31 @@ function renderCard(data, item, sold) {
   const profit = itemProfitVND(item);
   const roiVal = itemRoi(item);
   const ageCls = days >= 30 ? 'age-red' : days >= 15 ? 'age-orange' : 'age-gray';
-  const wName = !sold ? walletName(data, buyWalletId(data, item.id)) : '';
+  const wName = sold
+    ? walletName(data, sellWalletId(data, item.id))
+    : walletName(data, buyWalletId(data, item.id));
   const searchKey = `${item.itemName || ''} ${item.note || ''}`.toLowerCase();
 
   return `<article class="biz-card" data-item data-search="${esc(searchKey)}">`
     + `<div class="biz-info">`
     + `<strong>${esc(item.itemName || 'Hàng hóa')}</strong>`
     + `<span class="hint">${sold
-      ? `Bán ${esc(item.sellDate)} · ${money(item.sellPriceVND)} VND`
+      ? `Bán ${esc(item.sellDate)} · ${money(item.sellPriceVND)} VND${wName ? ` · ${esc(wName)}` : ''}`
       : `Vốn ${money(costKRW)} KRW · ${esc(item.buyDate)}${wName ? ` · ${esc(wName)}` : ''}`}</span>`
     + (item.note ? `<span class="hint">${esc(item.note)}</span>` : '')
     + `<div class="biz-row">${sold
       ? `<span class="roi-badge ${roiVal < 0 ? 'neg' : ''}">${roiVal >= 0 ? '+' : ''}${roiVal.toFixed(1)}% ROI</span><strong class="${profit >= 0 ? 'positive' : 'negative'}">${profit > 0 ? '+' : ''}${money(profit)} VND</strong>`
       : `<span class="stock-age ${ageCls}">Tồn ${days} ngày</span>`}</div>`
     + `</div>`
-    + (sold ? '' : `<div class="biz-actions">`
-      + `<button class="btn small" type="button" data-edit="${esc(item.id)}">Sửa</button>`
-      + `<button class="btn small success" type="button" data-sell="${esc(item.id)}">✓ Đã bán</button>`
-      + `</div>`)
+    + (sold
+      ? `<div class="biz-actions">`
+        + `<button class="btn small" type="button" data-edit-sold="${esc(item.id)}">Sửa</button>`
+        + `<button class="btn small danger" type="button" data-del-sold="${esc(item.id)}">Xóa</button>`
+        + `</div>`
+      : `<div class="biz-actions">`
+        + `<button class="btn small" type="button" data-edit="${esc(item.id)}">Sửa</button>`
+        + `<button class="btn small success" type="button" data-sell="${esc(item.id)}">✓ Đã bán</button>`
+        + `</div>`)
     + `</article>`;
 }
 
@@ -83,7 +97,7 @@ function openBusinessModal(api, title, fields, onSubmit, removeConfig = null) {
   api.openModal(
     `<div class="modal-head"><h2>${title}</h2><button class="close" type="button">×</button></div>`
     + `<form id="business-form" class="form-grid compact">${fields}`
-    + `${removeConfig ? '<button id="remove-item" class="btn danger span2" type="button">Xóa hàng hóa</button>' : ''}`
+    + `${removeConfig ? `<button id="remove-item" class="btn danger span2" type="button">${esc(removeConfig.buttonText || 'Xóa hàng hóa')}</button>` : ''}`
     + `<button class="btn primary span2" type="submit">Lưu</button></form>`
   );
 
@@ -152,6 +166,38 @@ function openEditModal(api, data, item) {
     }),
     {
       label: item.itemName || 'hàng hóa',
+      buttonText: 'Xóa hàng hóa',
+      action: () => engine.deleteInventory(data, { itemId: item.id })
+    }
+  );
+}
+
+function openEditSoldModal(api, data, item) {
+  const currentBuyWallet = buyWalletId(data, item.id);
+  const currentSellWallet = sellWalletId(data, item.id);
+  openBusinessModal(
+    api,
+    'Sửa đơn đã bán',
+    `<div class="field span2"><label>Tên hàng</label><input name="itemName" value="${esc(item.itemName)}" required></div>`
+    + `<div class="field"><label>Tổng vốn (KRW)</label><input name="totalCostKRW" data-money value="${money(itemCostKRW(item))}" required></div>`
+    + `<div class="field"><label>Ví trừ KRW</label><select name="buyWalletId" required>${walletOptions(data, 'KRW', currentBuyWallet)}</select></div>`
+    + `<div class="field"><label>Giá bán (VND)</label><input name="sellPriceVND" data-money value="${money(item.sellPriceVND)}" required></div>`
+    + `<div class="field"><label>Ví nhận VND</label><select name="sellWalletId" required>${walletOptions(data, 'VND', currentSellWallet)}</select></div>`
+    + `<div class="field span2"><label>Ngày bán</label><input name="sellDate" type="date" value="${esc(item.sellDate || today())}" required></div>`
+    + `<div class="field span2"><label>Ghi chú</label><input name="note" value="${esc(item.note)}"></div>`,
+    v => engine.updateSoldInventory(data, {
+      itemId: item.id,
+      itemName: v.itemName,
+      totalCostKRW: v.totalCostKRW,
+      buyWalletId: v.buyWalletId,
+      sellPriceVND: v.sellPriceVND,
+      sellWalletId: v.sellWalletId,
+      sellDate: v.sellDate,
+      note: v.note
+    }),
+    {
+      label: item.itemName || 'đơn đã bán',
+      buttonText: 'Xóa đơn đã bán',
       action: () => engine.deleteInventory(data, { itemId: item.id })
     }
   );
@@ -235,6 +281,23 @@ export function bind(root, api) {
     btn.addEventListener('click', () => {
       const item = data.inventory.find(i => i.id === btn.dataset.edit);
       if (item) openEditModal(api, data, item);
+    });
+  });
+
+  root.querySelectorAll('[data-edit-sold]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const item = data.inventory.find(i => i.id === btn.dataset.editSold);
+      if (item) openEditSoldModal(api, data, item);
+    });
+  });
+
+  root.querySelectorAll('[data-del-sold]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const item = data.inventory.find(i => i.id === btn.dataset.delSold);
+      if (!item) return;
+      api.deleteWithUndo(item.itemName || 'đơn đã bán', () => {
+        engine.deleteInventory(data, { itemId: item.id });
+      });
     });
   });
 

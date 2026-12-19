@@ -334,9 +334,85 @@ export function updateInventoryBuy(data, { itemId, itemName, buyDate, totalCostK
   return item;
 }
 
+export function updateSoldInventory(data, {
+  itemId, itemName, totalCostKRW, buyWalletId, sellDate, sellPriceVND, sellWalletId, note
+} = {}) {
+  const item = findInventory(data, itemId);
+  if (item.status !== 'sold') throw new Error('Chỉ dùng cho đơn hàng đã bán.');
+
+  const buySource = ensureWalletCurrency(data, buyWalletId, 'KRW');
+  const sellDest = ensureWalletCurrency(data, sellWalletId, 'VND');
+
+  const extraCost = number(item.extraCostKRW);
+  const totalCost = positive(totalCostKRW, 'Tổng vốn');
+  if (totalCost <= extraCost) throw new Error('Tổng vốn phải lớn hơn chi phí phụ đã ghi vào ví.');
+  const buyPrice = totalCost - extraCost;
+  const sellPrice = positive(sellPriceVND, 'Giá bán');
+
+  const relatedDebts = data.debts.filter(debt => debt.refInventoryId === item.id);
+  const debtPrincipalSum = relatedDebts.reduce((sum, debt) => sum + number(debt.principal), 0);
+  if (sellPrice < debtPrincipalSum) {
+    throw new Error('Giá bán không thể nhỏ hơn phần công nợ đang gắn với đơn này.');
+  }
+  const collectedPart = sellPrice - debtPrincipalSum;
+
+  item.itemName = text(itemName, item.itemName);
+  item.buyPriceKRW = buyPrice;
+  item.sellDate = isoDate(sellDate || item.sellDate);
+  item.sellPriceVND = sellPrice;
+  item.note = text(note);
+
+  const buyEntry = data.ledger.find(e => e.type === TYPES.INVENTORY_BUY && e.refId === item.id);
+  if (buyEntry) {
+    Object.assign(buyEntry, compactLedgerEntry({
+      ...buyEntry,
+      sourceId: buySource.id,
+      sourceCurrency: 'KRW',
+      sourceAmount: buyPrice,
+      destAmount: buyPrice,
+      note: item.note
+    }));
+  }
+
+  const saleEntry = data.ledger.find(
+    e => e.type === TYPES.INVENTORY_SALE && e.refId === item.id && e.destId !== 'sys_receivable'
+  );
+  if (saleEntry) {
+    if (collectedPart > 0) {
+      Object.assign(saleEntry, compactLedgerEntry({
+        ...saleEntry,
+        date: item.sellDate,
+        destId: sellDest.id,
+        destCurrency: 'VND',
+        sourceAmount: collectedPart,
+        destAmount: collectedPart,
+        note: item.note
+      }));
+    } else {
+      data.ledger = data.ledger.filter(e => e.id !== saleEntry.id);
+    }
+  } else if (collectedPart > 0) {
+    pushLedger(data, {
+      type: TYPES.INVENTORY_SALE,
+      date: item.sellDate,
+      sourceId: 'sys_revenue',
+      sourceCurrency: 'VND',
+      sourceAmount: collectedPart,
+      destId: sellDest.id,
+      destCurrency: 'VND',
+      destAmount: collectedPart,
+      rateSnapshot: data.settings.currentExchangeRate,
+      bookRate: item.sellRate || data.settings.currentExchangeRate,
+      refId: item.id,
+      note: item.note
+    });
+  }
+
+  return item;
+}
+
 export function deleteInventory(data, { itemId } = {}) {
   const item = findInventory(data, itemId);
-  if (item.status !== 'in_stock') throw new Error('Chỉ xóa được hàng chưa bán.');
   const relatedIds = new Set([item.id]);
   for (const debt of data.debts) {
     if (debt.refInventoryId === item.id) relatedIds.add(debt.id);

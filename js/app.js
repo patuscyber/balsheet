@@ -1,5 +1,5 @@
 import {
-  loadData, saveData, clearData, exportData, importData,
+  createDefaultData, loadData, saveData, clearData, exportData, importData,
   downloadFilename, normalizeData, markBackupNow, needsBackup
 } from './storage.js';
 import * as engine from './engine.js';
@@ -294,7 +294,9 @@ function openSettings() {
     + `<div class="field"><label>Loại tiền</label><select name="currency"><option>KRW</option><option>VND</option></select></div>`
     + `<button class="btn primary" type="submit">Thêm ví</button></form></div>`
 
-    + `<div class="card"><h3 class="card-title">Số dư đầu kỳ</h3><form id="opening-form" class="form-grid two">`
+    + `<div class="card"><h3 class="card-title">Số dư đầu kỳ</h3>`
+    + `<p class="hint" style="margin:0 0 6px">Chỉ dùng để cộng thêm vốn ban đầu. Muốn chỉnh số dư về đúng thực tế, bấm <strong>Đối soát</strong> ở tab Tài sản.</p>`
+    + `<form id="opening-form" class="form-grid two">`
     + `<div class="field"><label>Ví</label><select name="walletId" required>${walletOptions('ALL')}</select></div>`
     + `<div class="field"><label>Số tiền</label><input name="amount" data-money required></div>`
     + `<div class="field"><label>Ngày</label><input name="date" type="date" value="${new Date().toISOString().slice(0, 10)}"></div>`
@@ -303,11 +305,12 @@ function openSettings() {
 
     + authCardHtml()
 
-    + `<div class="card"><h3 class="card-title">Sao lưu thủ công</h3>`
+    + `<div class="card"><h3 class="card-title">Sao lưu &amp; làm mới dữ liệu</h3>`
     + (backupDue ? `<div class="warn-box">Đã hơn 14 ngày chưa sao lưu — nên bấm Export JSON để lưu dự phòng.</div>` : '')
     + `<div class="actions"><button class="btn" id="export-data" type="button">Export JSON</button>`
     + `<label class="btn">Import JSON<input id="import-data" type="file" accept="application/json" hidden></label>`
-    + `<button class="btn danger" id="clear-data" type="button">Xóa dữ liệu local</button></div></div>`
+    + `<button class="btn danger" id="reset-all-data" type="button">Xóa sạch về 0 (cả Cloud)</button>`
+    + `<button class="btn" id="clear-data" type="button">Chỉ xóa bộ nhớ máy</button></div></div>`
   );
   bindSettings();
 }
@@ -398,8 +401,29 @@ function bindSettings() {
     }
   });
 
+  modalRoot.querySelector('#reset-all-data')?.addEventListener('click', async () => {
+    const loggedIn = Boolean(FirebaseSync.getCurrentUser());
+    const msg = loggedIn
+      ? 'Xóa sạch toàn bộ dữ liệu (số dư ví, hàng hóa, thu chi, công nợ, chốt sổ) về 0 trên CẢ MÁY NÀY VÀ FIREBASE CLOUD?'
+      : 'Xóa sạch toàn bộ dữ liệu trên máy này về 0?';
+    if (!confirm(msg)) return;
+    const prevRate = number(data.settings?.currentExchangeRate, 18.5);
+    const fresh = createDefaultData();
+    fresh.settings.currentExchangeRate = prevRate;
+    data = saveData(fresh);
+    undoState = null;
+    if (loggedIn) {
+      FirebaseSync.readyToSync = true;
+      const ok = await FirebaseSync.syncToCloud(data, { force: true });
+      setSyncStatus(ok ? 'ok' : 'warn', ok ? 'Đã đồng bộ' : 'Lỗi đồng bộ');
+    }
+    closeModal();
+    render();
+    toast(loggedIn ? 'Đã xóa sạch dữ liệu về 0 trên máy và Cloud.' : 'Đã xóa sạch dữ liệu về 0.');
+  });
+
   modalRoot.querySelector('#clear-data')?.addEventListener('click', () => {
-    if (confirm('Xóa toàn bộ dữ liệu local?')) {
+    if (confirm('Chỉ xóa dữ liệu lưu tạm trên máy này? (Nếu đang đăng nhập Cloud, tải lại trang sẽ kéo dữ liệu Cloud về)')) {
       clearData();
       location.reload();
     }
