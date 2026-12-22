@@ -26,10 +26,17 @@ function totalProfit(data, summary) {
 function recentAverage(data) {
   const from = Date.now() - 30 * 86400000;
   let total = 0;
+  const fallbackRate = n(data.settings?.currentExchangeRate) || 18.5;
   (data.inventory || [])
     .filter(item => item.status === 'sold' && new Date(`${item.sellDate}T23:59:59`).getTime() >= from)
     .forEach(item => {
-      total += n(item.sellPriceVND) - (n(item.buyPriceKRW) + n(item.extraCostKRW)) * n(item.buyRate);
+      const buyRate = n(item.buyRate) || fallbackRate;
+      const sellRate = n(item.sellRate) || buyRate;
+      const revVND = String(item.sellCurrency || 'VND').toUpperCase() === 'KRW'
+        ? (n(item.sellPriceVND) > 0 ? n(item.sellPriceVND) : n(item.sellPriceKRW) * sellRate)
+        : n(item.sellPriceVND);
+      const costVND = (n(item.buyPriceKRW) + n(item.extraCostKRW) + n(item.shipCostKRW)) * buyRate;
+      total += revVND - costVND;
     });
   (data.ledger || []).forEach(entry => {
     if (new Date(`${entry.date}T23:59:59`).getTime() < from) return;

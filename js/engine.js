@@ -21,6 +21,9 @@ export const TYPES = Object.freeze({
   ADJUSTMENT: 'adjustment'
 });
 
+export const SHIPPING_DEBT_ID = 'debt_shipping_krw';
+export const SHIPPING_DEBT_TAG = 'shipping_payable';
+
 const DELETABLE_LEDGER_TYPES = new Set([
   TYPES.INCOME,
   TYPES.PERSONAL_EXPENSE,
@@ -31,6 +34,32 @@ const DELETABLE_LEDGER_TYPES = new Set([
   TYPES.ADJUSTMENT,
   TYPES.OPENING
 ]);
+
+function localToday() {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+function normalizeOptionalDate(value) {
+  if (value === null || value === undefined) return null;
+  const raw = String(value).trim();
+  if (!raw) return null;
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(raw);
+  if (match) {
+    const y = Number(match[1]);
+    const m = Number(match[2]);
+    const d = Number(match[3]);
+    const dt = new Date(y, m - 1, d);
+    if (dt.getFullYear() === y && dt.getMonth() === m - 1 && dt.getDate() === d) return raw;
+    return null;
+  }
+  const parsed = new Date(raw);
+  if (Number.isNaN(parsed.getTime())) return null;
+  return `${parsed.getFullYear()}-${String(parsed.getMonth() + 1).padStart(2, '0')}-${String(parsed.getDate()).padStart(2, '0')}`;
+}
 
 function pushLedger(data, fields) {
   const entry = compactLedgerEntry(fields);
@@ -67,6 +96,67 @@ function amountInVND(amount, currency, rate) {
   return sameCurrency(currency, 'VND') ? amount : amount * rate;
 }
 
+export function itemTotalCostKRW(item) {
+  return number(item?.buyPriceKRW) + number(item?.extraCostKRW) + number(item?.shipCostKRW);
+}
+
+export function itemRevenueVND(item, fallbackRate = 18.5) {
+  if (sameCurrency(item?.sellCurrency || 'VND', 'KRW')) {
+    if (number(item?.sellPriceVND) > 0) return number(item.sellPriceVND);
+    const rate = number(item?.sellRate) || number(item?.buyRate) || fallbackRate;
+    return number(item?.sellPriceKRW) * rate;
+  }
+  return number(item?.sellPriceVND);
+}
+
+function findShippingDebt(data) {
+  return (data.debts || []).find(
+    d => d.systemTag === SHIPPING_DEBT_TAG
+      || d.id === SHIPPING_DEBT_ID
+      || (d.direction === 'payable' && d.currency === 'KRW' && text(d.person) === 'Bên vận chuyển')
+  );
+}
+
+function adjustShippingDebt(data, deltaKRW, date) {
+  const delta = number(deltaKRW);
+  if (!delta) return null;
+  let debt = findShippingDebt(data);
+  if (delta > 0) {
+    if (!debt) {
+      debt = {
+        id: SHIPPING_DEBT_ID,
+        systemTag: SHIPPING_DEBT_TAG,
+        direction: 'payable',
+        person: 'Bên vận chuyển',
+        currency: 'KRW',
+        principal: delta,
+        paid: 0,
+        status: 'open',
+        refInventoryId: null,
+        date: normalizeOptionalDate(date) || localToday(),
+        note: 'Tổng phí ship hàng hóa'
+      };
+      data.debts.push(debt);
+      return debt;
+    }
+    debt.systemTag = SHIPPING_DEBT_TAG;
+    debt.principal = number(debt.principal) + delta;
+    debt.status = debtStatus(debt.principal, number(debt.paid));
+    debt.date = normalizeOptionalDate(date) || debt.date || localToday();
+    return debt;
+  }
+  if (!debt) return null;
+  const nextPrincipal = Math.max(0, number(debt.principal) + delta);
+  const paid = number(debt.paid);
+  if (nextPrincipal <= 0 && paid <= 0) {
+    data.debts = data.debts.filter(item => item.id !== debt.id);
+    return null;
+  }
+  debt.principal = Math.max(paid, nextPrincipal);
+  debt.status = debtStatus(debt.principal, paid);
+  return debt;
+}
+
 export function walletBalances(data) {
   return data.wallets.map(item => {
     const balance = data.ledger.reduce((total, entry) => {
@@ -89,7 +179,7 @@ export function addOpeningBalance(data, { walletId, amount, date, note } = {}) {
   const value = positive(amount, 'Số dư đầu kỳ');
   return pushLedger(data, {
     type: TYPES.OPENING,
-    date,
+    date: normalizeOptionalDate(date) || localToday(),
     sourceId: 'sys_opening',
     sourceCurrency: target.currency,
     sourceAmount: value,
@@ -108,12 +198,13 @@ export function addAdjustmentBalance(data, { walletId, actualAmount, date, note,
   const current = walletBalance(data, walletId);
   const difference = actual - current;
   if (difference === 0) return null;
+  const entryDate = normalizeOptionalDate(date) || localToday();
 
   if (difference < 0 && treatShortageAsExpense) {
     const shortage = Math.abs(difference);
     return pushLedger(data, {
       type: TYPES.PERSONAL_EXPENSE,
-      date,
+      date: entryDate,
       sourceId: target.id,
       sourceCurrency: target.currency,
       sourceAmount: shortage,
@@ -131,7 +222,7 @@ export function addAdjustmentBalance(data, { walletId, actualAmount, date, note,
     return addOpeningBalance(data, {
       walletId,
       amount: actual,
-      date,
+      date: entryDate,
       note: note || 'Số dư đầu kỳ nhập nhanh'
     });
   }
@@ -141,7 +232,7 @@ export function addAdjustmentBalance(data, { walletId, actualAmount, date, note,
   const value = Math.abs(difference);
   return pushLedger(data, {
     type: TYPES.ADJUSTMENT,
-    date,
+    date: entryDate,
     sourceId,
     sourceCurrency: target.currency,
     sourceAmount: value,
@@ -159,7 +250,7 @@ export function addIncome(data, { walletId, amount, currency, date, note } = {})
   const value = positive(amount, 'Thu nhập');
   return pushLedger(data, {
     type: TYPES.INCOME,
-    date,
+    date: normalizeOptionalDate(date) || localToday(),
     sourceId: 'sys_income',
     sourceCurrency: target.currency,
     sourceAmount: value,
@@ -179,7 +270,7 @@ export function addExpense(data, { walletId, amount, currency, kind = 'biz', dat
   const systemId = kind === 'personal' ? 'sys_personal_expense' : kind === 'gift' ? 'sys_gift' : 'sys_biz_expense';
   return pushLedger(data, {
     type,
-    date,
+    date: normalizeOptionalDate(date) || localToday(),
     sourceId: target.id,
     sourceCurrency: target.currency,
     sourceAmount: value,
@@ -202,7 +293,7 @@ export function transfer(data, { sourceId, destId, amount, date, note } = {}) {
   const value = positive(amount, 'Số tiền chuyển');
   return pushLedger(data, {
     type: TYPES.TRANSFER,
-    date,
+    date: normalizeOptionalDate(date) || localToday(),
     sourceId,
     sourceCurrency: source.currency,
     sourceAmount: value,
@@ -215,24 +306,40 @@ export function transfer(data, { sourceId, destId, amount, date, note } = {}) {
   });
 }
 
-export function exchangeCurrency(data, { sourceId, destId, sourceAmount, destAmount, bookRate, date, note } = {}) {
-  const source = ensureWalletCurrency(data, sourceId, 'KRW');
-  const dest = ensureWalletCurrency(data, destId, 'VND');
-  const sourceValue = positive(sourceAmount, 'Số KRW đổi');
-  const destValue = positive(destAmount, 'Số VND nhận');
+export function exchangeCurrency(data, {
+  sourceId, destId, sourceAmount, destAmount, exchangeRate, bookRate, date, note
+} = {}) {
+  const source = wallet(data, sourceId);
+  const dest = wallet(data, destId);
+  if (source.currency === dest.currency) {
+    throw new Error('Vui lòng chọn 2 ví khác loại tiền (KRW và VND).');
+  }
+  const sourceValue = positive(sourceAmount, `Số ${source.currency} chi`);
+  let destValue = number(destAmount);
+  if (!(destValue > 0) && number(exchangeRate) > 0) {
+    const customRate = positive(exchangeRate, 'Tỷ giá đổi');
+    destValue = source.currency === 'KRW'
+      ? Math.round(sourceValue * customRate)
+      : Math.round(sourceValue / customRate);
+  }
+  destValue = positive(destValue, `Số ${dest.currency} nhận`);
   const referenceRate = rateOf(data, bookRate);
+  const fxRealizedVND = source.currency === 'KRW'
+    ? destValue - sourceValue * referenceRate
+    : destValue * referenceRate - sourceValue;
+
   return pushLedger(data, {
     type: TYPES.FX,
-    date,
+    date: normalizeOptionalDate(date) || localToday(),
     sourceId: source.id,
-    sourceCurrency: 'KRW',
+    sourceCurrency: source.currency,
     sourceAmount: sourceValue,
     destId: dest.id,
-    destCurrency: 'VND',
+    destCurrency: dest.currency,
     destAmount: destValue,
     rateSnapshot: data.settings.currentExchangeRate,
     bookRate: referenceRate,
-    fxRealizedVND: destValue - sourceValue * referenceRate,
+    fxRealizedVND,
     note
   });
 }
@@ -247,19 +354,26 @@ export function deleteLedgerEntry(data, entryId) {
   return true;
 }
 
-export function buyInventory(data, { itemName, buyDate, buyPriceKRW, buyRate, walletId, note } = {}) {
+export function buyInventory(data, {
+  itemName, buyDate, buyPriceKRW, shipCostKRW = 0, buyRate, walletId, note
+} = {}) {
   const source = ensureWalletCurrency(data, walletId, 'KRW');
   const price = positive(buyPriceKRW, 'Giá mua');
+  const shipCost = nonNegative(shipCostKRW || 0, 'Phí ship');
   const rate = rateOf(data, buyRate);
+  const normalizedBuyDate = buyDate === undefined ? localToday() : normalizeOptionalDate(buyDate);
   const item = {
     id: id('item'),
     itemName: text(itemName, 'Hàng kinh doanh'),
-    buyDate: isoDate(buyDate),
+    buyDate: normalizedBuyDate,
     buyPriceKRW: price,
     extraCostKRW: 0,
+    shipCostKRW: shipCost,
     buyRate: rate,
     sellDate: null,
+    sellCurrency: 'VND',
     sellPriceVND: 0,
+    sellPriceKRW: 0,
     sellRate: 0,
     status: 'in_stock',
     note: text(note)
@@ -267,7 +381,7 @@ export function buyInventory(data, { itemName, buyDate, buyPriceKRW, buyRate, wa
   data.inventory.push(item);
   pushLedger(data, {
     type: TYPES.INVENTORY_BUY,
-    date: item.buyDate,
+    date: item.buyDate || localToday(),
     sourceId: source.id,
     sourceCurrency: 'KRW',
     sourceAmount: price,
@@ -279,6 +393,7 @@ export function buyInventory(data, { itemName, buyDate, buyPriceKRW, buyRate, wa
     refId: item.id,
     note
   });
+  if (shipCost > 0) adjustShippingDebt(data, shipCost, item.buyDate);
   return item;
 }
 
@@ -290,7 +405,7 @@ export function addInventoryCost(data, { itemId, walletId, amountKRW, date, note
   item.extraCostKRW = number(item.extraCostKRW) + value;
   return pushLedger(data, {
     type: TYPES.INVENTORY_COST,
-    date,
+    date: normalizeOptionalDate(date) || localToday(),
     sourceId: source.id,
     sourceCurrency: 'KRW',
     sourceAmount: value,
@@ -304,25 +419,33 @@ export function addInventoryCost(data, { itemId, walletId, amountKRW, date, note
   });
 }
 
-export function updateInventoryBuy(data, { itemId, itemName, buyDate, totalCostKRW, buyRate, walletId, note } = {}) {
+export function updateInventoryBuy(data, {
+  itemId, itemName, buyDate, buyCostKRW, totalCostKRW, shipCostKRW, buyRate, walletId, note
+} = {}) {
   const item = findInventory(data, itemId);
   if (item.status !== 'in_stock') throw new Error('Chỉ sửa được hàng đang tồn.');
   const source = ensureWalletCurrency(data, walletId, 'KRW');
   const extraCost = number(item.extraCostKRW);
-  const total = positive(totalCostKRW, 'Tổng vốn');
-  if (total <= extraCost) throw new Error('Tổng vốn phải lớn hơn chi phí phụ đã ghi vào ví.');
-  const price = total - extraCost;
+  const rawBuy = buyCostKRW !== undefined ? buyCostKRW : totalCostKRW;
+  const totalBuy = positive(rawBuy, 'Giá mua');
+  if (totalBuy <= extraCost) throw new Error('Giá mua phải lớn hơn chi phí phụ đã ghi vào ví.');
+  const price = totalBuy - extraCost;
+  const oldShip = number(item.shipCostKRW);
+  const nextShip = shipCostKRW !== undefined ? nonNegative(shipCostKRW || 0, 'Phí ship') : oldShip;
   const rate = rateOf(data, number(buyRate) || item.buyRate || data.settings.currentExchangeRate);
+
   item.itemName = text(itemName, item.itemName);
-  item.buyDate = isoDate(buyDate || item.buyDate);
+  if (buyDate !== undefined) item.buyDate = normalizeOptionalDate(buyDate);
   item.buyPriceKRW = price;
+  item.shipCostKRW = nextShip;
   item.buyRate = rate;
   item.note = text(note);
+
   const entry = data.ledger.find(e => e.type === TYPES.INVENTORY_BUY && e.refId === item.id);
   if (entry) {
     Object.assign(entry, compactLedgerEntry({
       ...entry,
-      date: item.buyDate,
+      date: item.buyDate || entry.date || localToday(),
       sourceId: source.id,
       sourceCurrency: 'KRW',
       sourceAmount: price,
@@ -331,41 +454,64 @@ export function updateInventoryBuy(data, { itemId, itemName, buyDate, totalCostK
       note: text(note)
     }));
   }
+
+  const deltaShip = nextShip - oldShip;
+  if (deltaShip !== 0) adjustShippingDebt(data, deltaShip, item.buyDate);
   return item;
 }
 
 export function updateSoldInventory(data, {
-  itemId, itemName, totalCostKRW, buyWalletId, sellDate, sellPriceVND, sellWalletId, note
+  itemId, itemName, buyDate, buyCostKRW, totalCostKRW, shipCostKRW, buyWalletId,
+  sellDate, sellCurrency, sellPrice, sellPriceVND, sellPriceKRW, sellWalletId, note
 } = {}) {
   const item = findInventory(data, itemId);
   if (item.status !== 'sold') throw new Error('Chỉ dùng cho đơn hàng đã bán.');
 
+  const currency = assertCurrency(sellCurrency || item.sellCurrency || 'VND');
   const buySource = ensureWalletCurrency(data, buyWalletId, 'KRW');
-  const sellDest = ensureWalletCurrency(data, sellWalletId, 'VND');
+  const sellDest = ensureWalletCurrency(data, sellWalletId, currency);
 
   const extraCost = number(item.extraCostKRW);
-  const totalCost = positive(totalCostKRW, 'Tổng vốn');
-  if (totalCost <= extraCost) throw new Error('Tổng vốn phải lớn hơn chi phí phụ đã ghi vào ví.');
-  const buyPrice = totalCost - extraCost;
-  const sellPrice = positive(sellPriceVND, 'Giá bán');
+  const rawBuy = buyCostKRW !== undefined ? buyCostKRW : totalCostKRW;
+  const totalBuy = positive(rawBuy, 'Giá mua');
+  if (totalBuy <= extraCost) throw new Error('Giá mua phải lớn hơn chi phí phụ đã ghi vào ví.');
+  const buyPrice = totalBuy - extraCost;
+
+  const oldShip = number(item.shipCostKRW);
+  const nextShip = shipCostKRW !== undefined ? nonNegative(shipCostKRW || 0, 'Phí ship') : oldShip;
+
+  const rawSell = sellPrice !== undefined
+    ? sellPrice
+    : (currency === 'KRW' ? sellPriceKRW : sellPriceVND);
+  const finalSellPrice = positive(rawSell, 'Giá bán');
+  const rate = rateOf(data, number(item.sellRate) || number(item.buyRate) || data.settings.currentExchangeRate);
 
   const relatedDebts = data.debts.filter(debt => debt.refInventoryId === item.id);
+  if (relatedDebts.some(debt => !sameCurrency(debt.currency, currency))) {
+    throw new Error('Đơn này đang gắn công nợ bằng loại tiền khác, hãy xóa/tất toán công nợ trước khi đổi tiền bán.');
+  }
   const debtPrincipalSum = relatedDebts.reduce((sum, debt) => sum + number(debt.principal), 0);
-  if (sellPrice < debtPrincipalSum) {
+  if (finalSellPrice < debtPrincipalSum) {
     throw new Error('Giá bán không thể nhỏ hơn phần công nợ đang gắn với đơn này.');
   }
-  const collectedPart = sellPrice - debtPrincipalSum;
+  const collectedPart = finalSellPrice - debtPrincipalSum;
 
   item.itemName = text(itemName, item.itemName);
+  if (buyDate !== undefined) item.buyDate = normalizeOptionalDate(buyDate);
   item.buyPriceKRW = buyPrice;
-  item.sellDate = isoDate(sellDate || item.sellDate);
-  item.sellPriceVND = sellPrice;
+  item.shipCostKRW = nextShip;
+  item.sellDate = normalizeOptionalDate(sellDate) || normalizeOptionalDate(item.sellDate) || localToday();
+  item.sellCurrency = currency;
+  item.sellRate = rate;
+  item.sellPriceKRW = currency === 'KRW' ? finalSellPrice : 0;
+  item.sellPriceVND = currency === 'VND' ? finalSellPrice : Math.round(finalSellPrice * rate);
   item.note = text(note);
 
   const buyEntry = data.ledger.find(e => e.type === TYPES.INVENTORY_BUY && e.refId === item.id);
   if (buyEntry) {
     Object.assign(buyEntry, compactLedgerEntry({
       ...buyEntry,
+      date: item.buyDate || buyEntry.date || localToday(),
       sourceId: buySource.id,
       sourceCurrency: 'KRW',
       sourceAmount: buyPrice,
@@ -382,10 +528,12 @@ export function updateSoldInventory(data, {
       Object.assign(saleEntry, compactLedgerEntry({
         ...saleEntry,
         date: item.sellDate,
+        sourceCurrency: currency,
         destId: sellDest.id,
-        destCurrency: 'VND',
+        destCurrency: currency,
         sourceAmount: collectedPart,
         destAmount: collectedPart,
+        bookRate: rate,
         note: item.note
       }));
     } else {
@@ -396,23 +544,26 @@ export function updateSoldInventory(data, {
       type: TYPES.INVENTORY_SALE,
       date: item.sellDate,
       sourceId: 'sys_revenue',
-      sourceCurrency: 'VND',
+      sourceCurrency: currency,
       sourceAmount: collectedPart,
       destId: sellDest.id,
-      destCurrency: 'VND',
+      destCurrency: currency,
       destAmount: collectedPart,
       rateSnapshot: data.settings.currentExchangeRate,
-      bookRate: item.sellRate || data.settings.currentExchangeRate,
+      bookRate: rate,
       refId: item.id,
       note: item.note
     });
   }
 
+  const deltaShip = nextShip - oldShip;
+  if (deltaShip !== 0) adjustShippingDebt(data, deltaShip, item.sellDate);
   return item;
 }
 
 export function deleteInventory(data, { itemId } = {}) {
   const item = findInventory(data, itemId);
+  const oldShip = number(item.shipCostKRW);
   const relatedIds = new Set([item.id]);
   for (const debt of data.debts) {
     if (debt.refInventoryId === item.id) relatedIds.add(debt.id);
@@ -423,43 +574,70 @@ export function deleteInventory(data, { itemId } = {}) {
   ));
   data.debts = data.debts.filter(debt => debt.refInventoryId !== item.id);
   data.inventory = data.inventory.filter(entry => entry.id !== item.id);
+  if (oldShip > 0) adjustShippingDebt(data, -oldShip);
   return true;
 }
 
-export function sellInventory(data, { itemId, sellDate, sellPriceVND, sellRate, walletId, collectedVND = 0, person, note } = {}) {
+export function sellInventory(data, {
+  itemId, sellDate, sellCurrency = 'VND', sellPrice, sellPriceVND, sellPriceKRW,
+  shipCostKRW, sellRate, walletId, collected, collectedVND, person, note
+} = {}) {
   const item = findInventory(data, itemId);
   if (item.status !== 'in_stock') throw new Error('Hàng đã được bán.');
-  const price = positive(sellPriceVND, 'Giá bán');
+
+  const currency = assertCurrency(sellCurrency || 'VND');
+  const rawPrice = sellPrice !== undefined
+    ? sellPrice
+    : (currency === 'KRW' ? sellPriceKRW : sellPriceVND);
+  const price = positive(rawPrice, 'Giá bán');
   const rate = rateOf(data, sellRate);
-  const collected = Math.min(Math.max(number(collectedVND), 0), price);
-  const unpaid = price - collected;
-  if (collected > 0) ensureWalletCurrency(data, walletId, 'VND');
-  item.sellDate = isoDate(sellDate);
-  item.sellPriceVND = price;
+
+  const rawCollected = collected !== undefined
+    ? collected
+    : (currency === 'VND' && collectedVND !== undefined ? collectedVND : price);
+  const collectedAmount = Math.min(Math.max(number(rawCollected), 0), price);
+  const unpaid = price - collectedAmount;
+
+  if (collectedAmount > 0) ensureWalletCurrency(data, walletId, currency);
+
+  if (shipCostKRW !== undefined) {
+    const oldShip = number(item.shipCostKRW);
+    const nextShip = nonNegative(shipCostKRW || 0, 'Phí ship');
+    item.shipCostKRW = nextShip;
+    const deltaShip = nextShip - oldShip;
+    if (deltaShip !== 0) adjustShippingDebt(data, deltaShip, sellDate || item.buyDate);
+  }
+
+  item.sellDate = normalizeOptionalDate(sellDate) || localToday();
+  item.sellCurrency = currency;
   item.sellRate = rate;
+  item.sellPriceKRW = currency === 'KRW' ? price : 0;
+  item.sellPriceVND = currency === 'VND' ? price : Math.round(price * rate);
   item.status = 'sold';
-  if (note) item.note = text(note);
-  if (collected > 0) {
+  if (note !== undefined && note !== '') item.note = text(note);
+
+  if (collectedAmount > 0) {
     pushLedger(data, {
       type: TYPES.INVENTORY_SALE,
       date: item.sellDate,
       sourceId: 'sys_revenue',
-      sourceCurrency: 'VND',
-      sourceAmount: collected,
+      sourceCurrency: currency,
+      sourceAmount: collectedAmount,
       destId: walletId,
-      destCurrency: 'VND',
-      destAmount: collected,
+      destCurrency: currency,
+      destAmount: collectedAmount,
       rateSnapshot: data.settings.currentExchangeRate,
       bookRate: rate,
       refId: item.id,
       note
     });
   }
+
   if (unpaid > 0) {
     const debt = createDebt(data, {
       direction: 'receivable',
       person,
-      currency: 'VND',
+      currency,
       principal: unpaid,
       refInventoryId: item.id,
       date: item.sellDate,
@@ -469,10 +647,10 @@ export function sellInventory(data, { itemId, sellDate, sellPriceVND, sellRate, 
       type: TYPES.INVENTORY_SALE,
       date: item.sellDate,
       sourceId: 'sys_revenue',
-      sourceCurrency: 'VND',
+      sourceCurrency: currency,
       sourceAmount: unpaid,
       destId: 'sys_receivable',
-      destCurrency: 'VND',
+      destCurrency: currency,
       destAmount: unpaid,
       rateSnapshot: data.settings.currentExchangeRate,
       bookRate: rate,
@@ -497,7 +675,7 @@ export function createDebt(data, { direction, person, currency, principal, paid 
     paid: initialPaid,
     status: debtStatus(value, initialPaid),
     refInventoryId: refInventoryId || null,
-    date: isoDate(date),
+    date: normalizeOptionalDate(date) || localToday(),
     note: text(note)
   };
   data.debts.push(debt);
@@ -517,7 +695,7 @@ export function updateDebt(data, { debtId, direction, person, currency, principa
   debt.principal = value;
   debt.paid = paidValue;
   debt.status = debtStatus(value, paidValue);
-  debt.date = isoDate(date || debt.date);
+  debt.date = normalizeOptionalDate(date) || debt.date || localToday();
   debt.note = text(note);
   return debt;
 }
@@ -542,7 +720,7 @@ export function collectDebt(data, { debtId, walletId, amount, date, note } = {})
   debt.status = debtStatus(debt.principal, debt.paid);
   return pushLedger(data, {
     type: TYPES.DEBT_COLLECT,
-    date,
+    date: normalizeOptionalDate(date) || localToday(),
     sourceId: 'sys_receivable',
     sourceCurrency: debt.currency,
     sourceAmount: value,
@@ -565,7 +743,7 @@ export function repayDebt(data, { debtId, walletId, amount, date, note } = {}) {
   debt.status = debtStatus(debt.principal, debt.paid);
   return pushLedger(data, {
     type: TYPES.DEBT_REPAY,
-    date,
+    date: normalizeOptionalDate(date) || localToday(),
     sourceId: source.id,
     sourceCurrency: source.currency,
     sourceAmount: value,
@@ -582,10 +760,11 @@ export function repayDebt(data, { debtId, walletId, amount, date, note } = {}) {
 export function loanGiven(data, { walletId, amount, currency, person, date, note } = {}) {
   const source = ensureWalletCurrency(data, walletId, currency);
   const value = positive(amount, 'Khoản cho vay');
-  const debt = createDebt(data, { direction: 'receivable', person, currency: source.currency, principal: value, date, note });
+  const entryDate = normalizeOptionalDate(date) || localToday();
+  const debt = createDebt(data, { direction: 'receivable', person, currency: source.currency, principal: value, date: entryDate, note });
   pushLedger(data, {
     type: TYPES.LOAN_GIVEN,
-    date,
+    date: entryDate,
     sourceId: source.id,
     sourceCurrency: source.currency,
     sourceAmount: value,
@@ -603,10 +782,11 @@ export function loanGiven(data, { walletId, amount, currency, person, date, note
 export function loanReceived(data, { walletId, amount, currency, person, date, note } = {}) {
   const target = ensureWalletCurrency(data, walletId, currency);
   const value = positive(amount, 'Khoản vay nhận');
-  const debt = createDebt(data, { direction: 'payable', person, currency: target.currency, principal: value, date, note });
+  const entryDate = normalizeOptionalDate(date) || localToday();
+  const debt = createDebt(data, { direction: 'payable', person, currency: target.currency, principal: value, date: entryDate, note });
   pushLedger(data, {
     type: TYPES.LOAN_RECEIVED,
-    date,
+    date: entryDate,
     sourceId: 'sys_payable',
     sourceCurrency: target.currency,
     sourceAmount: value,
@@ -637,10 +817,10 @@ export function businessProfit(data, closingRate = data.settings.currentExchange
   const rate = rateOf(data, closingRate);
   const revenue = data.inventory
     .filter(item => item.status === 'sold')
-    .reduce((sum, item) => sum + number(item.sellPriceVND), 0);
+    .reduce((sum, item) => sum + itemRevenueVND(item, rate), 0);
   const soldCost = data.inventory
     .filter(item => item.status === 'sold')
-    .reduce((sum, item) => sum + (number(item.buyPriceKRW) + number(item.extraCostKRW)) * number(item.buyRate), 0);
+    .reduce((sum, item) => sum + itemTotalCostKRW(item) * (number(item.buyRate) || rate), 0);
   const bizExpense = data.ledger
     .filter(entry => entry.destId === 'sys_biz_expense')
     .reduce((sum, entry) => sum + amountInVND(entry.destAmount, entry.destCurrency, number(entry.bookRate, rate)), 0);
@@ -654,7 +834,7 @@ export function calculateSummary(data, closingRate = data.settings.currentExchan
   const walletVND = balances.filter(item => item.currency === 'VND').reduce((sum, item) => sum + item.balance, 0);
   const inventoryCostKRW = data.inventory
     .filter(item => item.status === 'in_stock')
-    .reduce((sum, item) => sum + number(item.buyPriceKRW) + number(item.extraCostKRW), 0);
+    .reduce((sum, item) => sum + itemTotalCostKRW(item), 0);
   const totals = debtTotals(data);
   const receivablesVND = totals.VND.receivable + totals.KRW.receivable * rate;
   const payablesVND = totals.VND.payable + totals.KRW.payable * rate;
@@ -663,7 +843,7 @@ export function calculateSummary(data, closingRate = data.settings.currentExchan
   const fxRealizedVND = data.ledger.reduce((sum, entry) => sum + number(entry.fxRealizedVND), 0);
   const fxUnrealizedVND = data.inventory
     .filter(item => item.status === 'in_stock')
-    .reduce((sum, item) => sum + (number(item.buyPriceKRW) + number(item.extraCostKRW)) * (rate - number(item.buyRate)), 0);
+    .reduce((sum, item) => sum + itemTotalCostKRW(item) * (rate - (number(item.buyRate) || rate)), 0);
 
   return {
     walletsSummary: balances,

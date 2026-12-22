@@ -79,8 +79,14 @@ function makePoints(data, key, mode = 'business') {
 
   (data.inventory || []).forEach(item => {
     if (item.status !== 'sold') return;
-    const profit = num(item.sellPriceVND) - (num(item.buyPriceKRW) + num(item.extraCostKRW)) * num(item.buyRate);
-    add(item.sellDate, profit, 1);
+    const fallbackRate = num(data.settings?.currentExchangeRate) || 18.5;
+    const buyRate = num(item.buyRate) || fallbackRate;
+    const sellRate = num(item.sellRate) || buyRate;
+    const revVND = String(item.sellCurrency || 'VND').toUpperCase() === 'KRW'
+      ? (num(item.sellPriceVND) > 0 ? num(item.sellPriceVND) : num(item.sellPriceKRW) * sellRate)
+      : num(item.sellPriceVND);
+    const costVND = (num(item.buyPriceKRW) + num(item.extraCostKRW) + num(item.shipCostKRW)) * buyRate;
+    add(item.sellDate, revVND - costVND, 1);
   });
 
   (data.ledger || []).forEach(entry => {

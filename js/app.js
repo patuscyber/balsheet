@@ -17,11 +17,16 @@ const modalRoot = document.querySelector('#modal-root');
 const toastRoot = document.querySelector('#toast');
 
 const NUMERIC_FIELDS = new Set([
-  'amount', 'buyPriceKRW', 'buyRate', 'amountKRW', 'totalCostKRW',
-  'sellPriceVND', 'collectedVND', 'sellRate', 'sourceAmount', 'destAmount',
-  'bookRate', 'principal', 'paid', 'closingRate', 'currentExchangeRate',
-  'targetProfitVND', 'actualAmount'
+  'amount', 'buyPriceKRW', 'buyCostKRW', 'buyRate', 'amountKRW', 'totalCostKRW', 'shipCostKRW',
+  'sellPrice', 'sellPriceVND', 'sellPriceKRW', 'collected', 'collectedVND', 'sellRate',
+  'sourceAmount', 'destAmount', 'exchangeRate', 'bookRate', 'principal', 'paid',
+  'closingRate', 'currentExchangeRate', 'targetProfitVND', 'actualAmount'
 ]);
+
+function localToday() {
+  const now = new Date();
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+}
 
 let data = loadData();
 let activeTab = 'goals';
@@ -53,13 +58,22 @@ function walletOptions(currency = 'ALL') {
     .join('') || '<option value="">Chưa có ví phù hợp</option>';
 }
 
+const DECIMAL_RATE_FIELDS = new Set([
+  'buyRate', 'sellRate', 'exchangeRate', 'bookRate', 'closingRate', 'currentExchangeRate'
+]);
+
 function formValues(form) {
   const result = {};
   new FormData(form).forEach((value, key) => {
     result[key] = typeof value === 'string' ? value.trim() : value;
   });
   for (const key of Object.keys(result)) {
-    if (NUMERIC_FIELDS.has(key)) result[key] = number(result[key]);
+    if (DECIMAL_RATE_FIELDS.has(key)) {
+      const parsed = Number(String(result[key] ?? '').replace(',', '.'));
+      result[key] = Number.isFinite(parsed) ? parsed : 0;
+    } else if (NUMERIC_FIELDS.has(key)) {
+      result[key] = number(result[key]);
+    }
   }
   return result;
 }
@@ -87,7 +101,7 @@ function helpers() {
     money,
     walletOptions,
     esc,
-    today: () => new Date().toISOString().slice(0, 10)
+    today: localToday
   };
 }
 
@@ -299,7 +313,7 @@ function openSettings() {
     + `<form id="opening-form" class="form-grid two">`
     + `<div class="field"><label>Ví</label><select name="walletId" required>${walletOptions('ALL')}</select></div>`
     + `<div class="field"><label>Số tiền</label><input name="amount" data-money required></div>`
-    + `<div class="field"><label>Ngày</label><input name="date" type="date" value="${new Date().toISOString().slice(0, 10)}"></div>`
+    + `<div class="field"><label>Ngày</label><input name="date" type="date" value="${localToday()}"></div>`
     + `<div class="field"><label>Ghi chú</label><input name="note"></div>`
     + `<button class="btn primary" type="submit">Ghi số dư đầu kỳ</button></form></div>`
 
